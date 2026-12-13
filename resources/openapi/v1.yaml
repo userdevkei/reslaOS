@@ -1,0 +1,448 @@
+openapi: 3.1.0
+info:
+  title: "{{APP_NAME}} API"
+  version: "1.0.0"
+  description: |
+    Versioned REST API (FND-04).
+
+    **Authentication** — `Authorization: Bearer <api key>` (create keys under Administration → API clients).
+    Each key has scopes, an optional IP allow-list and a per-minute rate limit.
+
+    **Idempotency** — `POST` endpoints that move money or send messages require an `Idempotency-Key` header.
+    Repeating a request with the same key and body returns the original response (`Idempotent-Replayed: true`)
+    instead of running it again.
+
+    **Errors** — every error uses the same shape (see `Error`). Every response carries `X-Request-Id`.
+servers:
+  - url: "{{SERVER_URL}}"
+security:
+  - bearerAuth: []
+tags:
+  - name: System
+  - name: Users
+  - name: Payments
+  - name: Messaging
+  - name: Maps
+paths:
+  /ping:
+    get:
+      tags: [System]
+      summary: Check the key and see its scopes
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  status: { type: string, example: ok }
+                  time: { type: string, format: date-time }
+                  client: { type: string }
+                  scopes: { type: array, items: { type: string } }
+                  rate_limit_per_minute: { type: integer }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+  /users:
+    get:
+      tags: [Users]
+      summary: List users (scope users:read)
+      parameters:
+        - { name: q, in: query, schema: { type: string }, description: Search name or email }
+        - { name: status, in: query, schema: { type: string, enum: [active, inactive] } }
+        - { name: page, in: query, schema: { type: integer, minimum: 1 } }
+        - { name: per_page, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 25 } }
+      responses:
+        "200":
+          description: Page of users
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/User" } }
+                  meta: { $ref: "#/components/schemas/PageMeta" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /users/{id}:
+    get:
+      tags: [Users]
+      summary: Get one user (scope users:read)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string, minLength: 12, maxLength: 12 } }
+      responses:
+        "200":
+          description: User
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: "#/components/schemas/User" } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /products:
+    get:
+      tags: [Products]
+      summary: List products (scope products:read). Defaults to active products.
+      parameters:
+        - { name: q, in: query, schema: { type: string }, description: "Name, SKU or any part number (dashes/spaces ignored)" }
+        - { name: status, in: query, schema: { type: string, enum: [draft, active, inactive, discontinued, superseded], default: active } }
+        - { name: category, in: query, schema: { type: string }, description: Category code }
+        - { name: updated_since, in: query, schema: { type: string, format: date-time }, description: For incremental sync }
+        - { name: page, in: query, schema: { type: integer, minimum: 1 } }
+        - { name: per_page, in: query, schema: { type: integer, minimum: 1, maximum: 100, default: 25 } }
+      responses:
+        "200":
+          description: Page of products
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data: { type: array, items: { $ref: "#/components/schemas/ProductSummary" } }
+                  meta: { $ref: "#/components/schemas/PageMeta" }
+        "401": { $ref: "#/components/responses/Unauthenticated" }
+        "403": { $ref: "#/components/responses/Forbidden" }
+  /products/lookup:
+    get:
+      tags: [Products]
+      summary: Look up by any number and get what to sell (follows verified supersession)
+      parameters:
+        - { name: number, in: query, required: true, schema: { type: string, minLength: 2, maxLength: 60 } }
+      responses:
+        "200":
+          description: Matching products with sell advice
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: array
+                    items:
+                      allOf:
+                        - $ref: "#/components/schemas/ProductSummary"
+                        - type: object
+                          properties:
+                            sell: { type: [object, "null"], properties: { id: { type: string }, sku: { type: string }, name: { type: string } } }
+                            sell_reason: { type: string }
+                            chain: { type: array, items: { type: object, properties: { to_sku: { type: string }, quantity_ratio: { type: number }, effective_from: { type: string, format: date } } } }
+                            alternatives: { type: array, items: { type: object, properties: { id: { type: string }, sku: { type: string }, name: { type: string } } } }
+        "422": { $ref: "#/components/responses/Validation" }
+  /products/{sku}:
+    get:
+      tags: [Products]
+      summary: One product with numbers, specifications, fitment and images
+      parameters:
+        - { name: sku, in: path, required: true, schema: { type: string }, description: SKU or 12-character id }
+      responses:
+        "200":
+          description: Product
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: "#/components/schemas/ProductDetail" } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /stock/availability:
+    get:
+      tags: [Stock]
+      summary: Available stock by warehouse (scope stock:read). Includes the replacement to sell when the part is superseded.
+      parameters:
+        - { name: sku, in: query, required: true, schema: { type: string } }
+        - { name: warehouse, in: query, schema: { type: string }, description: Warehouse code (all when omitted) }
+      responses:
+        "200":
+          description: Availability
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      sku: { type: string }
+                      status: { type: string }
+                      sellable: { type: boolean }
+                      sell: { type: [object, "null"], properties: { sku: { type: string }, name: { type: string }, reason: { type: string } } }
+                      available_total: { type: number }
+                      warehouses: { type: array, items: { type: object, properties: { code: { type: string }, name: { type: string }, branch: { type: [string, "null"] }, available: { type: number }, reserved: { type: number }, in_transit: { type: number } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /stock/reservations:
+    post:
+      tags: [Stock]
+      summary: Reserve available stock (scope stock:reserve). Fails with 422 when not enough is available.
+      parameters:
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sku, warehouse, quantity, source_reference]
+              properties:
+                sku: { type: string }
+                warehouse: { type: string, description: Warehouse code }
+                quantity: { type: number, exclusiveMinimum: 0 }
+                source_reference: { type: string, maxLength: 60, description: Your order / cart reference }
+                customer_name: { type: string }
+                expires_in_hours: { type: integer, minimum: 1, maximum: 720 }
+                notes: { type: string }
+      responses:
+        "201": { description: Reserved, content: { application/json: { schema: { type: object, properties: { data: { $ref: "#/components/schemas/StockReservation" } } } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+        "422": { $ref: "#/components/responses/Validation" }
+  /stock/reservations/{number}:
+    get:
+      tags: [Stock]
+      summary: One of your reservations (scope stock:reserve)
+      parameters:
+        - { name: number, in: path, required: true, schema: { type: string }, example: RSV-2026-00001 }
+      responses:
+        "200": { description: Reservation, content: { application/json: { schema: { type: object, properties: { data: { $ref: "#/components/schemas/StockReservation" } } } } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /stock/reservations/{number}/release:
+    post:
+      tags: [Stock]
+      summary: Release all (or part) of a reservation (scope stock:reserve)
+      parameters:
+        - { name: number, in: path, required: true, schema: { type: string } }
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        content: { application/json: { schema: { type: object, properties: { quantity: { type: number, description: Omit to release everything open } } } } }
+      responses:
+        "200": { description: Updated reservation, content: { application/json: { schema: { type: object, properties: { data: { $ref: "#/components/schemas/StockReservation" } } } } } }
+        "422": { $ref: "#/components/responses/Validation" }
+  /stock/reservations/{number}/issue:
+    post:
+      tags: [Stock]
+      summary: Issue (sell) reserved stock (scope stock:issue)
+      parameters:
+        - { name: number, in: path, required: true, schema: { type: string } }
+        - $ref: "#/components/parameters/IdempotencyKey"
+      requestBody:
+        required: true
+        content: { application/json: { schema: { type: object, required: [quantity, reference], properties: { quantity: { type: number }, reference: { type: string, description: Your invoice / order no. } } } } }
+      responses:
+        "200": { description: Updated reservation, content: { application/json: { schema: { type: object, properties: { data: { $ref: "#/components/schemas/StockReservation" } } } } } }
+        "422": { $ref: "#/components/responses/Validation" }
+  /payments/mpesa/stk:
+    post:
+      tags: [Payments]
+      summary: Request an M-Pesa payment by STK push (scope payments:write)
+      description: The customer gets a PIN prompt. Poll GET /payments/mpesa/{id} until status is no longer "pending".
+      parameters:
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [phone, amount, reference]
+              properties:
+                phone: { type: string, example: "0712345678" }
+                amount: { type: number, minimum: 1, maximum: 250000, description: Whole shillings (rounded) }
+                reference: { type: string, maxLength: 12, example: INV-00123 }
+                description: { type: string, maxLength: 13, example: Parts order }
+      responses:
+        "202":
+          description: Request accepted by M-Pesa; awaiting customer
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: "#/components/schemas/MpesaTransaction" } } }
+        "422": { $ref: "#/components/responses/Validation" }
+        "502": { $ref: "#/components/responses/ProviderError" }
+        "503": { $ref: "#/components/responses/IntegrationDisabled" }
+  /payments/mpesa/{id}:
+    get:
+      tags: [Payments]
+      summary: Get an M-Pesa transaction (scope payments:read)
+      parameters:
+        - { name: id, in: path, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: Transaction
+          content:
+            application/json:
+              schema: { type: object, properties: { data: { $ref: "#/components/schemas/MpesaTransaction" } } }
+        "404": { $ref: "#/components/responses/NotFound" }
+  /messages/sms:
+    post:
+      tags: [Messaging]
+      summary: Send an SMS (scope messages:write)
+      parameters:
+        - { $ref: "#/components/parameters/IdempotencyKey" }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [to, message]
+              properties:
+                to: { type: string, example: "+254712345678" }
+                message: { type: string, maxLength: 918 }
+      responses:
+        "202":
+          description: Accepted by the SMS provider
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      id: { type: string }
+                      channel: { type: string }
+                      to: { type: string }
+                      status: { type: string, enum: [sent, failed] }
+                      provider_message_id: { type: [string, "null"] }
+                      error: { type: [string, "null"] }
+        "422": { $ref: "#/components/responses/Validation" }
+        "503": { $ref: "#/components/responses/IntegrationDisabled" }
+  /maps/geocode:
+    get:
+      tags: [Maps]
+      summary: Geocode an address (scope maps:read)
+      parameters:
+        - { name: address, in: query, required: true, schema: { type: string }, example: "Kitengela, Kenya" }
+      responses:
+        "200":
+          description: Best match
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  data:
+                    type: object
+                    properties:
+                      formatted_address: { type: string }
+                      lat: { type: number }
+                      lng: { type: number }
+                      place_id: { type: [string, "null"] }
+        "404": { $ref: "#/components/responses/NotFound" }
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: "rsl_XXXXXXXX_<40 chars>"
+  parameters:
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: { type: string, maxLength: 100 }
+      description: Unique per logical operation, e.g. a UUID. Reuse it when retrying the same request.
+  schemas:
+    Error:
+      type: object
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { type: string, example: validation_failed }
+            message: { type: string }
+            details: { type: object, additionalProperties: true }
+            request_id: { type: string }
+    PageMeta:
+      type: object
+      properties:
+        page: { type: integer }
+        per_page: { type: integer }
+        total: { type: integer }
+        last_page: { type: integer }
+    User:
+      type: object
+      properties:
+        id: { type: string }
+        first_name: { type: string }
+        middle_name: { type: [string, "null"] }
+        last_name: { type: string }
+        name: { type: string }
+        email: { type: string, format: email }
+        phone: { type: [string, "null"] }
+        is_active: { type: boolean }
+        roles: { type: array, items: { type: string } }
+        last_login_at: { type: [string, "null"], format: date-time }
+        created_at: { type: string, format: date-time }
+    ProductSummary:
+      type: object
+      properties:
+        id: { type: string }
+        sku: { type: string }
+        name: { type: string }
+        oem_number: { type: [string, "null"] }
+        type: { type: string, enum: [stock, non_stock, service] }
+        genuineness: { type: string, enum: [genuine, oem_equivalent, aftermarket] }
+        status: { type: string }
+        category: { type: [object, "null"], properties: { code: { type: string }, name: { type: string }, path: { type: string } } }
+        brand: { type: [object, "null"], properties: { code: { type: string }, name: { type: string } } }
+        unit: { type: string }
+        tax_class: { type: [object, "null"], properties: { code: { type: string }, rate: { type: number } } }
+        image_url: { type: [string, "null"] }
+        updated_at: { type: string, format: date-time }
+    ProductDetail:
+      allOf:
+        - $ref: "#/components/schemas/ProductSummary"
+        - type: object
+          properties:
+            description: { type: [string, "null"] }
+            tracking: { type: string, enum: [none, batch, serial] }
+            numbers: { type: array, items: { type: object, properties: { type: { type: string }, number: { type: string }, brand: { type: [string, "null"] } } } }
+            specifications: { type: array, items: { type: object, properties: { code: { type: [string, "null"] }, name: { type: string }, value: { type: string }, unit: { type: [string, "null"] } } } }
+            fitment: { type: array, items: { type: object, properties: { make: { type: string }, model: { type: string }, years: { type: string }, engine_code: { type: [string, "null"] }, position: { type: [string, "null"] }, verified: { type: boolean } } } }
+            images: { type: array, items: { type: object, properties: { url: { type: string }, caption: { type: [string, "null"] }, primary: { type: boolean } } } }
+            sell: { type: [object, "null"] }
+            sell_reason: { type: string }
+    StockReservation:
+      type: object
+      properties:
+        number: { type: string }
+        status: { type: string, enum: [active, fulfilled, released, expired] }
+        sku: { type: string }
+        warehouse: { type: string }
+        quantity: { type: number }
+        quantity_open: { type: number }
+        quantity_issued: { type: number }
+        quantity_released: { type: number }
+        source_reference: { type: [string, "null"] }
+        customer_name: { type: [string, "null"] }
+        expires_at: { type: [string, "null"], format: date-time }
+        created_at: { type: string, format: date-time }
+    MpesaTransaction:
+      type: object
+      properties:
+        id: { type: string }
+        type: { type: string, enum: [stk, c2b] }
+        status: { type: string, enum: [pending, completed, failed, cancelled] }
+        phone: { type: string }
+        amount: { type: number }
+        paid_amount: { type: [number, "null"] }
+        reference: { type: string }
+        mpesa_receipt: { type: [string, "null"] }
+        result_code: { type: [integer, "null"] }
+        result_desc: { type: [string, "null"] }
+        checkout_request_id: { type: [string, "null"] }
+        transaction_time: { type: [string, "null"], format: date-time }
+        environment: { type: string, enum: [mock, sandbox, live] }
+        created_at: { type: string, format: date-time }
+  responses:
+    Unauthenticated:
+      description: Missing, invalid, revoked or expired key
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    Forbidden:
+      description: Key lacks the scope or IP not allowed
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    NotFound:
+      description: Not found
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    Validation:
+      description: Validation failed (details per field)
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    ProviderError:
+      description: The external provider failed or could not be reached
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
+    IntegrationDisabled:
+      description: The connector is not enabled in this installation
+      content: { application/json: { schema: { $ref: "#/components/schemas/Error" } } }
